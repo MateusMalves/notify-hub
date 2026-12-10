@@ -23,3 +23,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://notify:notify@db:5432/notify_hub
+      NOTIFY_API_KEY: demo-notify-key
+    depends_on:
+      db:
+        condition: service_healthy
+      # No port: the worker polls PostgreSQL for due notifications.
+      # Scale with `docker compose up --scale worker=3`; the atomic
+      # claim/lease keeps each notification to one worker at a time.

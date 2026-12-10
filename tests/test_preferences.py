@@ -1,4 +1,4 @@
-from tests.conftest import notify
+from tests.conftest import notify, run_worker
 
 
 def _set_pref(client, auth_headers, user_id, channel, category, enabled):
@@ -31,7 +31,8 @@ def test_transactional_ignores_opt_out(client, auth_headers, templates):
     _set_pref(client, auth_headers, "ana", "email", "transactional", False)
     resp = notify(client, auth_headers)
     assert resp.status_code == 201, resp.text
-    assert resp.json()["status"] == "sent"
+    assert resp.json()["status"] == "queued"
+    assert run_worker(client) == 1
 
 
 def test_opt_out_on_other_channel_does_not_suppress(
@@ -45,7 +46,8 @@ def test_opt_out_on_other_channel_does_not_suppress(
         variables={"name": "Ana", "discount": "30%"},
     )
     assert resp.status_code == 201, resp.text
-    assert resp.json()["status"] == "sent"
+    assert resp.json()["status"] == "queued"
+    assert run_worker(client) == 1
 
 
 def test_no_preference_row_means_enabled(client, auth_headers, templates):
@@ -56,7 +58,8 @@ def test_no_preference_row_means_enabled(client, auth_headers, templates):
         variables={"name": "Ana", "discount": "30%"},
     )
     assert resp.status_code == 201, resp.text
-    assert resp.json()["status"] == "sent"
+    assert resp.json()["status"] == "queued"
+    assert run_worker(client) == 1
 
 
 def test_upsert_updates_same_row(client, auth_headers):
@@ -80,4 +83,5 @@ def test_re_opt_in_allows_marketing_again(client, auth_headers, templates):
         variables={"name": "Ana", "discount": "30%"},
     )
     assert resp.status_code == 201, resp.text
-    assert resp.json()["status"] == "sent"
+    assert resp.json()["status"] == "queued"
+    assert run_worker(client) == 1

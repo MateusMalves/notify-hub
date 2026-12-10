@@ -12,8 +12,8 @@ def create_app() -> FastAPI:
         description=(
             "Multi-channel notification service: templates with variables, "
             "per-user channel preferences, idempotent enqueue, opt-out "
-            "suppression for marketing, and persisted delivery attempts "
-            "with retry/backoff recording."
+            "suppression for marketing, and an autonomous worker that "
+            "claims queued notifications and retries with backoff."
         ),
         version="0.1.0",
     )

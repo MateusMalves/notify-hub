@@ -3,7 +3,8 @@
 Serviço de notificações multi-canal em Python (FastAPI + SQLAlchemy 2.0 +
 Alembic + PostgreSQL/SQLite): templates com variáveis, preferências por
 usuário/canal/categoria, enqueue idempotente, supressão por opt-out e
-tentativas de entrega persistidas com retry.
+tentativas de entrega persistidas com retry assíncrono executado por
+worker próprio.
 
 Nenhum e-mail/SMS/push real é enviado: o envio passa por um `Sender`
 simulado (protocolo substituível), então dá para exercitar retry e falha
@@ -17,8 +18,10 @@ sem credenciais de provedor.
   `idempotency_key` nas notificações e `(notification_id, attempt_no)`
   nas tentativas — invariantes garantidas pelo banco, não só pela API.
 - **Templates validados na criação**: placeholders `{name}` extraídos com
-  `string.Formatter`; sintaxe quebrada ou placeholder não-bare
-  (`{user.name}`, `{}`) é rejeitado com 422 na criação do template.
+  `string.Formatter`; sintaxe quebrada, placeholder não-bare
+  (`{user.name}`, `{}`), conversão (`{name!r}`) ou format spec
+  (`{name:>20}`) é rejeitado com 422 na criação do template — só
+  placeholder simples é aceito, como documentado.
   `{{NAME}}` é brace escapado (literal). Variável obrigatória faltando
   no enqueue → 422 listando o que falta, antes de qualquer envio.
 - **Preferências com precedência explícita**: ausência de linha =
@@ -30,12 +33,30 @@ sem credenciais de provedor.
   SHA-256 do payload canônico. Replay com o mesmo payload devolve a
   mesma notificação (HTTP 200, sem reenviar); mesma chave com payload
   diferente → 409. A unique no banco cobre a corrida entre workers.
-- **Dispatch com retry persistido**: cada tentativa vira uma linha em
-  `delivery_attempts` (número, outcome, erro, `backoff_seconds` de
-  1s/2s que um worker esperaria antes da próxima). Sucesso →
-  `sent` + `sent_at`; esgotar `NOTIFY_MAX_ATTEMPTS` (default 3) →
-  `failed`. O backoff é **registrado, não dormido**: o dispatch aqui é
-  síncrono e em processo.
+- **Retry assíncrono com worker próprio** (`python -m app.worker`, sem
+  Celery/Redis/Kafka): o POST só persiste `queued` +
+  `next_attempt_at` e retorna — nenhuma tentativa roda dentro da
+  requisição HTTP. O worker faz polling no banco, reivindica linhas
+  vencidas com claim atômico (UPDATE condicional + `claim_token`/lease)
+  e executa **uma tentativa por claim**; falha agenda a próxima em
+  `next_attempt_at = agora + backoff` (1s, 2s, ...), que o worker
+  espera de verdade via polling. Cada tentativa vira linha em
+  `delivery_attempts`. Sucesso → `sent` + `sent_at`; esgotar
+  `NOTIFY_MAX_ATTEMPTS` (default 3) → `failed`. Shutdown gracioso em
+  SIGTERM/SIGINT (termina o batch atual); erro num ciclo não mata o
+  worker. Vários workers podem rodar em paralelo
+  (`docker compose up --scale worker=3`).
+- **Recuperação de `queued` presas**: se o worker morre depois do
+  claim, a linha fica `queued` com lease; ao expirar
+  (`NOTIFY_WORKER_LEASE_SECONDS`, default 30), outro worker
+  reivindica e entrega. Finalizar exige o `claim_token`, então o
+  worker morto não sobrescreve o novo dono ao acordar. O sender
+  recebe `idempotency_key` estável (= id da notificação) para o
+  provedor deduplicar retry após falha ambígua.
+- **Corridas tratadas como domínio, não 500**: criar template e
+  upsert de preferência tratam `IntegrityError` com rollback e
+  releitura do vencedor (template → 409; preferência atualiza a
+  linha existente). Testado com threads/sessões independentes.
 - **Renderização snapshotada**: `rendered_subject`/`rendered_body` são
   gravados na notificação; editar o template depois não muda o que foi
   enviado.
@@ -53,12 +74,13 @@ pip install -r requirements-dev.txt
 alembic upgrade head
 python -m scripts.seed   # 2 templates, 1 opt-out, 1 envio + 1 supressão
 uvicorn app.main:app --reload   # http://localhost:8000/docs
+python -m app.worker            # em outro terminal: entrega + retries
 ```
 
 ### Docker Compose (PostgreSQL)
 
 ```bash
-docker compose up --build       # API em http://localhost:8006/docs
+docker compose up --build       # API :8006 + worker + PostgreSQL
 ```
 
 ### Testes
@@ -68,7 +90,13 @@ pytest -q
 ruff check app tests scripts
 ```
 
-A CI roda `ruff`, `alembic upgrade head` contra PostgreSQL 16 e `pytest`.
+A CI roda `ruff`, `alembic upgrade head` contra PostgreSQL 16 e
+`pytest` — incluindo os testes de integração PostgreSQL reais
+(`tests/test_postgres_integration.py`, gated por
+`TEST_DATABASE_URL`/`DATABASE_URL` PostgreSQL: idempotência
+concorrente, constraints/transacional e persistência de
+tentativas/claim). Localmente sem PostgreSQL eles são skipped; a
+suíte unitária roda em SQLite.
 
 ## Fluxo rápido (curl)
 
@@ -83,7 +111,7 @@ curl -s -X POST localhost:8000/templates -H "$H" -H "$CT" -d '{
   "subject":"Your order {order_id} shipped",
   "body":"Hi {name}, order {order_id} is on its way."}'
 
-# enqueue idempotente -> sent com 1 tentativa
+# enqueue idempotente -> queued (o worker entrega; GET mostra sent)
 curl -s -X POST localhost:8000/notifications -H "$H" -H "$CT" \
   -H "Idempotency-Key: req-1" -d '{
   "user_id":"ana","template_key":"order_shipped",
@@ -94,9 +122,10 @@ curl -s -X PUT localhost:8000/preferences/ana -H "$H" -H "$CT" -d '{
   "channel":"push","category":"marketing","enabled":false}'
 ```
 
-Para ver retry até `failed` localmente, suba com
+Para ver retry até `failed` localmente, suba API e worker com
 `NOTIFY_FAIL_USER_IDS=ana` (o sender simulado sempre rejeita esse
-usuário): a notificação termina `failed` com 3 tentativas gravadas.
+usuário): o worker tenta, espera o backoff entre tentativas e a
+notificação termina `failed` com 3 tentativas gravadas.
 
 ## Limitações honestas
 
@@ -104,11 +133,13 @@ usuário): a notificação termina `failed` com 3 tentativas gravadas.
   reais. Em produção, troque por um provedor atrás do protocolo
   `Sender` em `app/senders.py`. `NOTIFY_FAIL_USER_IDS` existe só para
   demonstrar o caminho de falha.
-- **Dispatch síncrono**: envio + retries acontecem dentro do POST.
-  Um worker real (fila/BullMQ/Celery) claimaria linhas `queued`,
-  dormiria o backoff entre tentativas e isolaria lentidão do provedor
-  da latência da API. O schema já comporta isso (`queued`, tentativas
-  persistidas, backoff registrado).
+- **Fila é o próprio banco**: polling com claim/lease em vez de
+  broker (Celery/Redis/Kafka). Adequado ao escopo; em escala, o
+  polling vira custo e um broker dedicado faria sentido. Entrega é
+  at-least-once na janela ambígua (provedor aceitou, processo morreu
+  antes de gravar): a `idempotency_key` estável passada ao sender é
+  o mecanismo de dedupe do lado do provedor — o sender simulado a
+  honra em memória, um provedor real precisa honrá-la também.
 - **Sem agendamento/quiet hours/fila por usuário**: nada de envio
   futuro, horário silencioso, deduplicação por conteúdo ou rate limit
   por provedor — fora do escopo deste demo.

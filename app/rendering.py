@@ -19,10 +19,17 @@ def extract_variables(template: str) -> list[str]:
         parsed = list(formatter.parse(template))
     except ValueError as exc:
         raise TemplateSyntaxError(str(exc)) from exc
-    for _literal, field_name, _spec, _conv in parsed:
+    for _literal, field_name, spec, conv in parsed:
         if field_name is None:
             continue
-        # Only bare names are supported: {name}. Reject {a.b}, {a[0]}, {}.
+        # Only bare names are supported: {name}. Reject conversions
+        # ({name!r}), format specs ({name:>20}) and nested specs.
+        if conv is not None or spec:
+            raise TemplateSyntaxError(
+                f"unsupported placeholder {{{field_name}}}: conversions "
+                "and format specs are not allowed, only {name}"
+            )
+        # Reject {a.b}, {a[0]}, {}.
         if not field_name.isidentifier():
             raise TemplateSyntaxError(
                 f"unsupported placeholder {{{field_name}}}: "

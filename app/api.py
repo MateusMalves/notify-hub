@@ -17,7 +17,6 @@ from app.schemas import (
     TemplateOut,
 )
 from app.security import require_api_key
-from app.senders import Sender, get_sender
 from app.services import (
     NotifyError,
     create_template,
@@ -126,11 +125,9 @@ def create_notification_endpoint(
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
-    sender: Sender = Depends(get_sender),
 ):
     notification, replayed = enqueue_notification(
         db,
-        sender,
         user_id=payload.user_id,
         template_key=payload.template_key,
         variables=payload.variables,

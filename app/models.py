@@ -95,6 +95,7 @@ class Notification(Base):
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_notification_idempotency"),
         Index("ix_notification_user_status", "user_id", "status"),
+        Index("ix_notification_due", "status", "next_attempt_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -115,6 +116,19 @@ class Notification(Base):
         Enum(NotificationStatus), nullable=False, default=NotificationStatus.queued
     )
     suppress_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # When the worker may next attempt delivery (backoff is waited out
+    # by the worker polling this column, not slept in the HTTP request).
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    # Worker claim/lease: only the holder of claim_token may finalize
+    # an attempt; an expired lease makes the row claimable again, which
+    # is how notifications abandoned by a crashed worker are recovered.
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime, nullable=False, default=_now
     )
@@ -146,8 +160,8 @@ class DeliveryAttempt(Base):
         Enum(AttemptOutcome), nullable=False
     )
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    # Delay a real worker would wait before the NEXT attempt (2**(n-1)s).
-    # Recorded, not slept: dispatch here is synchronous and in-process.
+    # Delay the worker waits before the NEXT attempt (2**(n-1)s),
+    # materialized as notifications.next_attempt_at at failure time.
     backoff_seconds: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0
     )

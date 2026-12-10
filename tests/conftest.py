@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import settings
-from app.db import Base, get_db
+from app.db import Base, get_db, make_engine
 from app.main import create_app
 from app.models import Channel
-from app.senders import DeliveryError, get_sender
+from app.senders import DeliveryError
+from app.services import process_due_notifications
 
 
 class ScriptedSender:
@@ -27,6 +27,7 @@ class ScriptedSender:
         user_id: str,
         subject: str | None,
         body: str,
+        idempotency_key: str | None = None,
     ) -> None:
         self.calls += 1
         if self.calls <= self.fail_times:
@@ -39,6 +40,8 @@ def make_client():
     engines = []
 
     def _make(sender=None):
+        from sqlalchemy import create_engine
+
         engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
@@ -59,9 +62,12 @@ def make_client():
 
         app = create_app()
         app.dependency_overrides[get_db] = override_get_db
-        if sender is not None:
-            app.dependency_overrides[get_sender] = lambda: sender
-        return TestClient(app)
+        client = TestClient(app)
+        # Tests drive delivery explicitly through the worker path:
+        # enqueue is asynchronous and never sends inside the request.
+        client.session_factory = testing_session
+        client.sender = sender or ScriptedSender()
+        return client
 
     yield _make
     for engine in engines:
@@ -129,3 +135,28 @@ def notify(client, auth_headers, *, user_id="ana", template_key="order_shipped",
             or {"name": "Ana", "order_id": "A-1042"},
         },
     )
+
+
+def run_worker(client, *, sender=None, now=None, worker_id="test-worker"):
+    """One worker pass over due notifications; returns attempts made."""
+    db = client.session_factory()
+    try:
+        return process_due_notifications(
+            db, sender or client.sender, worker_id=worker_id, now=now
+        )
+    finally:
+        db.close()
+
+
+@pytest.fixture()
+def file_db(tmp_path):
+    """File-backed SQLite (WAL) + session factory for real races.
+
+    In-memory StaticPool shares one connection, which would hide the
+    concurrency these tests exist to exercise.
+    """
+    engine = make_engine(f"sqlite:///{tmp_path}/notify-test.db")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    yield factory
+    engine.dispose()

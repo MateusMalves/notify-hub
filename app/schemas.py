@@ -97,6 +97,7 @@ class NotificationOut(BaseModel):
     rendered_body: str
     status: NotificationStatus
     suppress_reason: str | None
+    next_attempt_at: datetime | None
     attempts: list[AttemptOut]
     created_at: datetime
     sent_at: datetime | None

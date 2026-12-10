@@ -98,4 +98,25 @@ def test_escaped_braces_are_literal(client, auth_headers):
         variables={"name": "Ana"},
     )
     assert resp.status_code == 201, resp.text
+    assert resp.json()["status"] == "queued"
     assert resp.json()["rendered_body"] == "Use code {NAME} for Ana"
+
+
+def test_conversion_and_format_spec_rejected(client, auth_headers):
+    for key, body in [
+        ("conv", "Hi {name!r}"),
+        ("spec", "Hi {name:>20}"),
+        ("nested", "Hi {name:{width}}"),
+        ("conv_spec", "Hi {name!s:>10}"),
+    ]:
+        resp = client.post(
+            "/templates",
+            headers=auth_headers,
+            json={
+                "key": key,
+                "channel": "email",
+                "category": "transactional",
+                "body": body,
+            },
+        )
+        assert resp.status_code == 422, (body, resp.text)

@@ -1,10 +1,15 @@
-from tests.conftest import notify
+from tests.conftest import notify, run_worker
 
 
-def test_enqueue_renders_and_sends(client, auth_headers, templates):
+def test_enqueue_renders_queues_and_worker_sends(client, auth_headers, templates):
     resp = notify(client, auth_headers)
     assert resp.status_code == 201, resp.text
     data = resp.json()
+    assert data["status"] == "queued"
+    assert run_worker(client) == 1
+    data = client.get(
+        f"/notifications/{data['id']}", headers=auth_headers
+    ).json()
     assert data["status"] == "sent"
     assert data["channel"] == "email"
     assert data["category"] == "transactional"
@@ -36,7 +41,7 @@ def test_extra_variables_allowed(client, auth_headers, templates):
         variables={"name": "Ana", "order_id": "A-1", "unused": "x"},
     )
     assert resp.status_code == 201, resp.text
-    assert resp.json()["status"] == "sent"
+    assert resp.json()["status"] == "queued"
 
 
 def test_idempotency_replay_returns_same_notification(
@@ -75,6 +80,7 @@ def test_get_and_list_notifications(client, auth_headers, templates):
     resp = client.get("/notifications/nope", headers=auth_headers)
     assert resp.status_code == 404
 
+    assert run_worker(client) == 1
     resp = client.get(
         "/notifications?status=sent", headers=auth_headers
     )

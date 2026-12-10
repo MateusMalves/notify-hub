@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+import uuid
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -58,7 +59,20 @@ def create_template(
         key=key, channel=channel, category=category, subject=subject, body=body
     )
     db.add(template)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # Lost a create race: the unique constraint caught the duplicate.
+        # Reread the winner and report a domain conflict, never a 500.
+        winner = db.scalar(
+            select(NotificationTemplate).where(NotificationTemplate.key == key)
+        )
+        if winner is not None:
+            raise NotifyError(
+                409, f"template key already exists: {key}"
+            ) from None
+        raise NotifyError(409, "conflicting concurrent write") from None
     db.refresh(template)
     return template
 
@@ -83,13 +97,16 @@ def upsert_preference(
     category: Category,
     enabled: bool,
 ) -> UserPreference:
-    pref = db.scalar(
-        select(UserPreference).where(
-            UserPreference.user_id == user_id,
-            UserPreference.channel == channel,
-            UserPreference.category == category,
+    def _find() -> UserPreference | None:
+        return db.scalar(
+            select(UserPreference).where(
+                UserPreference.user_id == user_id,
+                UserPreference.channel == channel,
+                UserPreference.category == category,
+            )
         )
-    )
+
+    pref = _find()
     if pref is None:
         pref = UserPreference(
             user_id=user_id, channel=channel, category=category, enabled=enabled
@@ -98,7 +115,18 @@ def upsert_preference(
     else:
         pref.enabled = enabled
         pref.updated_at = datetime.now(UTC)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # Lost an insert race: update the winner's row instead of 500ing.
+        winner = _find()
+        if winner is None:
+            raise NotifyError(409, "conflicting concurrent write") from None
+        winner.enabled = enabled
+        winner.updated_at = datetime.now(UTC)
+        db.commit()
+        pref = winner
     db.refresh(pref)
     return pref
 
@@ -140,61 +168,206 @@ def _fingerprint(payload: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _dispatch(db: Session, notification: Notification, sender: Sender) -> None:
-    """Attempt delivery synchronously, persisting every attempt.
+def _due_condition(now: datetime):
+    """Queued, backoff elapsed, and unclaimed or lease expired."""
+    return (
+        Notification.status == NotificationStatus.queued,
+        or_(
+            Notification.next_attempt_at.is_(None),
+            Notification.next_attempt_at <= now,
+        ),
+        or_(
+            Notification.claim_expires_at.is_(None),
+            Notification.claim_expires_at <= now,
+        ),
+    )
 
-    Backoff is recorded (2**(n-1) seconds a worker would wait before the
-    next try) but not slept: this demo dispatches in-process. A queued
-    worker would claim rows with status='queued' and sleep between tries.
+
+def claim_due_notifications(
+    db: Session,
+    *,
+    worker_id: str,
+    limit: int = 20,
+    lease_seconds: int = 30,
+    now: datetime | None = None,
+) -> list[tuple[str, str]]:
+    """Atomically claim due notifications; returns (id, claim_token) pairs.
+
+    The claim is a conditional UPDATE re-checking due/lease state, so
+    two workers racing the same row produce exactly one winner on both
+    PostgreSQL and SQLite. Rows whose worker died mid-flight become
+    claimable again when the lease expires — that is the recovery path
+    for notifications stuck in ``queued``.
     """
-    for attempt_no in range(1, settings.max_attempts + 1):
-        backoff = 0 if attempt_no == settings.max_attempts else 2 ** (attempt_no - 1)
-        try:
-            sender.send(
-                channel=notification.channel,
-                user_id=notification.user_id,
-                subject=notification.rendered_subject,
-                body=notification.rendered_body,
-            )
-        except DeliveryError as exc:
-            db.add(
-                DeliveryAttempt(
-                    notification_id=notification.id,
-                    attempt_no=attempt_no,
-                    outcome=AttemptOutcome.failure,
-                    error=str(exc)[:300],
-                    backoff_seconds=backoff,
-                )
-            )
-            db.commit()
-            continue
-        db.add(
-            DeliveryAttempt(
-                notification_id=notification.id,
-                attempt_no=attempt_no,
-                outcome=AttemptOutcome.success,
-                error=None,
-                backoff_seconds=0,
+    now = now or datetime.now(UTC)
+    candidate_ids = list(
+        db.scalars(
+            select(Notification.id)
+            .where(*_due_condition(now))
+            .order_by(Notification.next_attempt_at, Notification.created_at)
+            .limit(limit)
+        ).all()
+    )
+    claimed: list[tuple[str, str]] = []
+    for notification_id in candidate_ids:
+        token = uuid.uuid4().hex
+        result = db.execute(
+            update(Notification)
+            .where(Notification.id == notification_id, *_due_condition(now))
+            .values(
+                claim_token=token,
+                claimed_by=worker_id,
+                claim_expires_at=now + timedelta(seconds=lease_seconds),
             )
         )
-        notification.status = NotificationStatus.sent
-        notification.sent_at = datetime.now(UTC)
-        db.commit()
-        return
-    notification.status = NotificationStatus.failed
+        if result.rowcount == 1:
+            claimed.append((notification_id, token))
     db.commit()
+    return claimed
+
+
+def process_claimed(
+    db: Session,
+    sender: Sender,
+    *,
+    notification_id: str,
+    claim_token: str,
+    now: datetime | None = None,
+) -> bool:
+    """Run ONE delivery attempt for a claimed notification.
+
+    Returns False (doing nothing) if the claim is no longer ours.
+    The sender is called outside any transaction; finalizing is a
+    conditional UPDATE on the claim token plus the attempt insert in
+    one transaction, so a worker whose lease expired mid-send cannot
+    overwrite the new owner's state. On failure the next attempt is
+    scheduled at ``now + backoff`` and the row returns to the pool.
+    """
+    now = now or datetime.now(UTC)
+    notification = db.scalar(
+        select(Notification).where(
+            Notification.id == notification_id,
+            Notification.claim_token == claim_token,
+            Notification.status == NotificationStatus.queued,
+        )
+    )
+    if notification is None:
+        db.rollback()
+        return False
+    last_attempt_no = db.scalar(
+        select(func.max(DeliveryAttempt.attempt_no)).where(
+            DeliveryAttempt.notification_id == notification_id
+        )
+    )
+    attempt_no = (last_attempt_no or 0) + 1
+    channel, user_id = notification.channel, notification.user_id
+    subject, body = notification.rendered_subject, notification.rendered_body
+    db.rollback()  # release the read transaction before calling out
+
+    error: str | None = None
+    try:
+        sender.send(
+            channel=channel,
+            user_id=user_id,
+            subject=subject,
+            body=body,
+            idempotency_key=notification_id,
+        )
+    except DeliveryError as exc:
+        error = str(exc)[:300]
+    except Exception as exc:  # unexpected provider failure: retryable
+        error = f"{type(exc).__name__}: {exc}"[:300]
+
+    exhausted = attempt_no >= settings.max_attempts
+    backoff = 0 if (error is None or exhausted) else 2 ** (attempt_no - 1)
+    if error is None:
+        values = {
+            "status": NotificationStatus.sent,
+            "sent_at": now,
+            "next_attempt_at": None,
+        }
+    elif exhausted:
+        values = {"status": NotificationStatus.failed, "next_attempt_at": None}
+    else:
+        values = {
+            "status": NotificationStatus.queued,
+            "next_attempt_at": now + timedelta(seconds=backoff),
+        }
+    values.update(
+        {"claim_token": None, "claimed_by": None, "claim_expires_at": None}
+    )
+    result = db.execute(
+        update(Notification)
+        .where(
+            Notification.id == notification_id,
+            Notification.claim_token == claim_token,
+            Notification.status == NotificationStatus.queued,
+        )
+        .values(**values)
+    )
+    if result.rowcount != 1:
+        # Lease was lost while sending; the new owner owns the outcome.
+        db.rollback()
+        return False
+    db.add(
+        DeliveryAttempt(
+            notification_id=notification_id,
+            attempt_no=attempt_no,
+            outcome=(
+                AttemptOutcome.success if error is None
+                else AttemptOutcome.failure
+            ),
+            error=error,
+            backoff_seconds=backoff,
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another worker already recorded this attempt number.
+        db.rollback()
+        return False
+    return True
+
+
+def process_due_notifications(
+    db: Session,
+    sender: Sender,
+    *,
+    worker_id: str = "worker",
+    limit: int = 20,
+    lease_seconds: int = 30,
+    now: datetime | None = None,
+) -> int:
+    """Claim a batch of due notifications and attempt each once."""
+    claimed = claim_due_notifications(
+        db, worker_id=worker_id, limit=limit,
+        lease_seconds=lease_seconds, now=now,
+    )
+    processed = 0
+    for notification_id, token in claimed:
+        if process_claimed(
+            db, sender, notification_id=notification_id,
+            claim_token=token, now=now,
+        ):
+            processed += 1
+    return processed
 
 
 def enqueue_notification(
     db: Session,
-    sender: Sender,
     *,
     user_id: str,
     template_key: str,
     variables: dict[str, str],
     idempotency_key: str | None,
 ) -> tuple[Notification, bool]:
-    """Create + dispatch a notification. Returns (notification, replayed)."""
+    """Persist a queued notification. Returns (notification, replayed).
+
+    Delivery is NOT attempted here: the autonomous worker
+    (``python -m app.worker``) claims due rows and retries with
+    backoff, so provider latency never blocks the HTTP request.
+    """
     fingerprint = _fingerprint(
         {"user_id": user_id, "template_key": template_key, "variables": variables}
     )
@@ -241,6 +414,7 @@ def enqueue_notification(
         ),
         rendered_body=render(template.body, variables),
         status=NotificationStatus.queued,
+        next_attempt_at=datetime.now(UTC),
     )
     db.add(notification)
     try:
@@ -267,12 +441,9 @@ def enqueue_notification(
     ):
         notification.status = NotificationStatus.suppressed
         notification.suppress_reason = "preference_opt_out"
+        notification.next_attempt_at = None
         db.commit()
         db.refresh(notification)
-        return notification, False
-
-    _dispatch(db, notification, sender)
-    db.refresh(notification)
     return notification, False
 
 

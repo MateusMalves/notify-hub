@@ -18,6 +18,22 @@ class Settings:
         self.fail_user_ids: frozenset[str] = frozenset(
             part.strip() for part in raw_fail.split(",") if part.strip()
         )
+        # Autonomous worker (python -m app.worker) tuning.
+        self.worker_poll_seconds: float = float(
+            os.getenv("NOTIFY_WORKER_POLL_SECONDS", "1")
+        )
+        self.worker_batch_size: int = int(
+            os.getenv("NOTIFY_WORKER_BATCH_SIZE", "20")
+        )
+        self.worker_lease_seconds: int = int(
+            os.getenv("NOTIFY_WORKER_LEASE_SECONDS", "30")
+        )
+        if self.worker_poll_seconds <= 0:
+            raise ValueError("NOTIFY_WORKER_POLL_SECONDS must be > 0")
+        if self.worker_batch_size <= 0:
+            raise ValueError("NOTIFY_WORKER_BATCH_SIZE must be > 0")
+        if self.worker_lease_seconds <= 0:
+            raise ValueError("NOTIFY_WORKER_LEASE_SECONDS must be > 0")
 
 
 settings = Settings()

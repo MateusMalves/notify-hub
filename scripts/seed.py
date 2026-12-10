@@ -8,7 +8,12 @@ from __future__ import annotations
 from app.db import SessionLocal
 from app.models import Category, Channel
 from app.senders import get_sender
-from app.services import create_template, enqueue_notification, upsert_preference
+from app.services import (
+    create_template,
+    enqueue_notification,
+    process_due_notifications,
+    upsert_preference,
+)
 
 
 def main() -> None:
@@ -37,10 +42,8 @@ def main() -> None:
             category=Category.marketing,
             enabled=False,
         )
-        sender = get_sender()
         sent, _ = enqueue_notification(
             db,
-            sender,
             user_id="ana",
             template_key="order_shipped",
             variables={
@@ -52,12 +55,15 @@ def main() -> None:
         )
         suppressed, _ = enqueue_notification(
             db,
-            sender,
             user_id="ana",
             template_key="promo_weekend",
             variables={"name": "Ana", "discount": "30%"},
             idempotency_key="seed-promo-1",
         )
+        # One explicit worker pass so the demo shows a delivered row;
+        # in deployment `python -m app.worker` does this continuously.
+        process_due_notifications(db, get_sender(), worker_id="seed")
+        db.refresh(sent)
         print(f"transactional -> {sent.status.value}: {sent.rendered_body}")
         print(f"marketing     -> {suppressed.status.value} "
               f"({suppressed.suppress_reason})")
