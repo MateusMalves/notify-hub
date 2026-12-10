@@ -28,12 +28,27 @@ class Settings:
         self.worker_lease_seconds: int = int(
             os.getenv("NOTIFY_WORKER_LEASE_SECONDS", "30")
         )
+        # A sender MUST give up within this budget. The lease has to
+        # outlive it (plus heartbeat renewal during the send), otherwise
+        # a slow-but-alive worker loses ownership mid-flight and a second
+        # worker can deliver the same notification externally.
+        self.sender_timeout_seconds: float = float(
+            os.getenv("NOTIFY_SENDER_TIMEOUT_SECONDS", "10")
+        )
         if self.worker_poll_seconds <= 0:
             raise ValueError("NOTIFY_WORKER_POLL_SECONDS must be > 0")
         if self.worker_batch_size <= 0:
             raise ValueError("NOTIFY_WORKER_BATCH_SIZE must be > 0")
         if self.worker_lease_seconds <= 0:
             raise ValueError("NOTIFY_WORKER_LEASE_SECONDS must be > 0")
+        if self.sender_timeout_seconds <= 0:
+            raise ValueError("NOTIFY_SENDER_TIMEOUT_SECONDS must be > 0")
+        if self.worker_lease_seconds <= self.sender_timeout_seconds:
+            raise ValueError(
+                "NOTIFY_WORKER_LEASE_SECONDS must exceed "
+                "NOTIFY_SENDER_TIMEOUT_SECONDS so a send cannot outlive "
+                "its lease"
+            )
 
 
 settings = Settings()

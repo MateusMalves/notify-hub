@@ -19,6 +19,8 @@ class ScriptedSender:
     def __init__(self, fail_times: int = 0) -> None:
         self.fail_times = fail_times
         self.calls = 0
+        self.idempotency_keys: list[str | None] = []
+        self.fencing_tokens: list[int | None] = []
 
     def send(
         self,
@@ -28,8 +30,11 @@ class ScriptedSender:
         subject: str | None,
         body: str,
         idempotency_key: str | None = None,
+        fencing_token: int | None = None,
     ) -> None:
         self.calls += 1
+        self.idempotency_keys.append(idempotency_key)
+        self.fencing_tokens.append(fencing_token)
         if self.calls <= self.fail_times:
             raise DeliveryError("scripted provider failure")
 

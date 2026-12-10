@@ -129,6 +129,13 @@ class Notification(Base):
     claim_expires_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime, nullable=True
     )
+    # Monotonic fencing token: incremented on EVERY claim, never reused.
+    # Passed to the sender so a provider can reject a stale owner whose
+    # lease expired mid-send (a lower generation arriving after a higher
+    # one), and checked on renew/finalize so the old owner cannot write.
+    claim_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime, nullable=False, default=_now
     )

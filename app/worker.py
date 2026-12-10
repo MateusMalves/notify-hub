@@ -8,6 +8,11 @@ is how work abandoned by a crashed worker is recovered.
 
 Multiple workers may run concurrently; the conditional-UPDATE claim
 guarantees each notification is attempted by one worker at a time.
+Ownership is fenced around the external send: re-verified and renewed
+immediately before sending, kept alive by heartbeat during a long
+send, and required (token + monotonic claim generation + valid lease)
+to finalize. The sender gets a stable idempotency key and the fencing
+token; without provider support for those, delivery is at-least-once.
 SIGTERM/SIGINT stop the loop after the current batch (graceful
 shutdown); a hard kill leaves claims that expire and are reclaimed.
 """
@@ -57,6 +62,11 @@ def run_worker(
     )
     if poll_seconds <= 0 or batch_size <= 0 or lease_seconds <= 0:
         raise ValueError("poll/batch/lease must all be > 0")
+    if lease_seconds <= settings.sender_timeout_seconds:
+        raise ValueError(
+            "lease must exceed the sender timeout budget so a send "
+            "cannot outlive its lease"
+        )
     stop = stop_event or threading.Event()
     total = 0
     cycles = 0
@@ -73,6 +83,7 @@ def run_worker(
                 worker_id=worker_id,
                 limit=batch_size,
                 lease_seconds=lease_seconds,
+                session_factory=session_factory,
             )
         except Exception as exc:  # a bad cycle must not kill the worker
             if db is not None:

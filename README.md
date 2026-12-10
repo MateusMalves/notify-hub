@@ -46,13 +46,25 @@ sem credenciais de provedor.
   SIGTERM/SIGINT (termina o batch atual); erro num ciclo não mata o
   worker. Vários workers podem rodar em paralelo
   (`docker compose up --scale worker=3`).
-- **Recuperação de `queued` presas**: se o worker morre depois do
-  claim, a linha fica `queued` com lease; ao expirar
-  (`NOTIFY_WORKER_LEASE_SECONDS`, default 30), outro worker
-  reivindica e entrega. Finalizar exige o `claim_token`, então o
-  worker morto não sobrescreve o novo dono ao acordar. O sender
-  recebe `idempotency_key` estável (= id da notificação) para o
-  provedor deduplicar retry após falha ambígua.
+- **Recuperação de `queued` presas + fencing do envio externo**: se o
+  worker morre depois do claim, a linha fica `queued` com lease; ao
+  expirar (`NOTIFY_WORKER_LEASE_SECONDS`, default 30), outro worker
+  reivindica e entrega. Impedir o worker antigo de *escrever no banco*
+  não basta — ele também não pode *enviar* depois de perder a posse.
+  Por isso a posse é cercada em três pontos: (1) imediatamente antes
+  de chamar o sender, um UPDATE condicional reverifica
+  `claim_token` + `claim_generation` (token de fencing monotônico,
+  incrementado a cada claim) + lease ainda válido e renova o lease —
+  posse perdida ou lease vencido aborta **sem chamar o sender**, mesmo
+  que ninguém tenha reivindicado ainda; (2) durante um envio longo,
+  heartbeat renova o lease, e o lease é obrigatoriamente maior que o
+  orçamento de timeout do sender (`NOTIFY_SENDER_TIMEOUT_SECONDS`,
+  default 10); (3) finalizar exige token + geração + lease válido,
+  então quem perdeu a posse no meio do envio não sobrescreve o novo
+  dono nem grava tentativa concorrente. O sender recebe
+  `idempotency_key` estável (= id da notificação) e o
+  `fencing_token` (geração) para o provedor deduplicar/rejeitar a
+  cópia da janela ambígua restante.
 - **Corridas tratadas como domínio, não 500**: criar template e
   upsert de preferência tratam `IntegrityError` com rollback e
   releitura do vencedor (template → 409; preferência atualiza a
@@ -136,10 +148,13 @@ notificação termina `failed` com 3 tentativas gravadas.
 - **Fila é o próprio banco**: polling com claim/lease em vez de
   broker (Celery/Redis/Kafka). Adequado ao escopo; em escala, o
   polling vira custo e um broker dedicado faria sentido. Entrega é
-  at-least-once na janela ambígua (provedor aceitou, processo morreu
-  antes de gravar): a `idempotency_key` estável passada ao sender é
-  o mecanismo de dedupe do lado do provedor — o sender simulado a
-  honra em memória, um provedor real precisa honrá-la também.
+  at-least-once na janela ambígua (lease perdido entre a reverificação
+  pré-envio e o provedor aceitar, ou provedor aceitou e o processo
+  morreu antes de gravar): nenhum fencing de banco desfaz um envio
+  externo já feito. A `idempotency_key` estável + `fencing_token`
+  monotônico passados ao sender são o mecanismo de dedupe/rejeição do
+  lado do provedor — o sender simulado honra os dois em memória; um
+  provedor real sem esse suporte mantém a garantia at-least-once.
 - **Sem agendamento/quiet hours/fila por usuário**: nada de envio
   futuro, horário silencioso, deduplicação por conteúdo ou rate limit
   por provedor — fora do escopo deste demo.

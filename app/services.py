@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select, update
@@ -190,8 +192,11 @@ def claim_due_notifications(
     limit: int = 20,
     lease_seconds: int = 30,
     now: datetime | None = None,
-) -> list[tuple[str, str]]:
-    """Atomically claim due notifications; returns (id, claim_token) pairs.
+) -> list[tuple[str, str, int]]:
+    """Atomically claim due notifications.
+
+    Returns (id, claim_token, claim_generation) triples. The generation
+    is a monotonic fencing token incremented on every claim.
 
     The claim is a conditional UPDATE re-checking due/lease state, so
     two workers racing the same row produce exactly one winner on both
@@ -208,7 +213,7 @@ def claim_due_notifications(
             .limit(limit)
         ).all()
     )
-    claimed: list[tuple[str, str]] = []
+    claimed: list[tuple[str, str, int]] = []
     for notification_id in candidate_ids:
         token = uuid.uuid4().hex
         result = db.execute(
@@ -218,12 +223,63 @@ def claim_due_notifications(
                 claim_token=token,
                 claimed_by=worker_id,
                 claim_expires_at=now + timedelta(seconds=lease_seconds),
+                claim_generation=Notification.claim_generation + 1,
             )
         )
         if result.rowcount == 1:
-            claimed.append((notification_id, token))
+            generation = db.scalar(
+                select(Notification.claim_generation).where(
+                    Notification.id == notification_id
+                )
+            )
+            claimed.append((notification_id, token, generation or 0))
     db.commit()
     return claimed
+
+
+def renew_claim(
+    db: Session,
+    *,
+    notification_id: str,
+    claim_token: str,
+    claim_generation: int | None = None,
+    lease_seconds: float | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Atomically verify ownership AND extend the lease.
+
+    This is the fencing check run immediately before the external send
+    (and by the heartbeat during it): it only succeeds while the token
+    (and generation, when given) still own the row and the lease has
+    not expired. A worker that lost possession — lease expired, row
+    reclaimed by someone else — gets False and must not send.
+    """
+    now = now or datetime.now(UTC)
+    conditions = [
+        Notification.id == notification_id,
+        Notification.claim_token == claim_token,
+        Notification.status == NotificationStatus.queued,
+        Notification.claim_expires_at.is_not(None),
+        Notification.claim_expires_at > now,
+    ]
+    if claim_generation is not None:
+        conditions.append(
+            Notification.claim_generation == claim_generation
+        )
+    # Without an explicit lease this is a pure ownership check (expiry
+    # unchanged); with one it also extends the lease from ``now``.
+    new_expiry = (
+        now + timedelta(seconds=lease_seconds)
+        if lease_seconds is not None
+        else Notification.claim_expires_at
+    )
+    result = db.execute(
+        update(Notification)
+        .where(*conditions)
+        .values(claim_expires_at=new_expiry)
+    )
+    db.commit()
+    return result.rowcount == 1
 
 
 def process_claimed(
@@ -232,18 +288,44 @@ def process_claimed(
     *,
     notification_id: str,
     claim_token: str,
+    claim_generation: int | None = None,
+    lease_seconds: float | None = None,
+    session_factory: Callable[[], Session] | None = None,
+    heartbeat_seconds: float | None = None,
     now: datetime | None = None,
 ) -> bool:
     """Run ONE delivery attempt for a claimed notification.
 
-    Returns False (doing nothing) if the claim is no longer ours.
-    The sender is called outside any transaction; finalizing is a
-    conditional UPDATE on the claim token plus the attempt insert in
-    one transaction, so a worker whose lease expired mid-send cannot
-    overwrite the new owner's state. On failure the next attempt is
-    scheduled at ``now + backoff`` and the row returns to the pool.
+    Ownership is fenced at three points, because preventing two workers
+    from writing the database does not by itself stop an external send:
+
+    1. Immediately before calling the sender, ``renew_claim`` atomically
+       re-verifies token + generation + unexpired lease and extends the
+       lease. A worker whose lease already expired (even if nobody has
+       reclaimed the row yet) or who was superseded aborts WITHOUT
+       calling the sender.
+    2. During a long send, a heartbeat thread renews the lease (when a
+       ``session_factory`` is given, as the worker does), so a slow but
+       alive sender does not lose ownership mid-flight. The lease is
+       also configured to outlive the sender timeout budget.
+    3. Finalizing is a conditional UPDATE on token + generation with
+       the lease still valid, plus the attempt insert in one
+       transaction, so an owner superseded mid-send cannot overwrite
+       the new owner's state or record a competing attempt.
+
+    The sender receives a stable ``idempotency_key`` (the notification
+    id) and the monotonic ``fencing_token`` (claim generation): a
+    provider honoring either can dedupe/reject the duplicate that the
+    remaining ambiguous window (lease lost between the pre-send check
+    and the provider accepting) could otherwise produce. Without
+    provider support the external guarantee is at-least-once.
+
+    Returns False (doing nothing, or discarding the outcome) if the
+    claim is no longer ours.
     """
+    injected_now = now
     now = now or datetime.now(UTC)
+    lease = lease_seconds  # None: verify ownership, do not extend
     notification = db.scalar(
         select(Notification).where(
             Notification.id == notification_id,
@@ -254,6 +336,8 @@ def process_claimed(
     if notification is None:
         db.rollback()
         return False
+    if claim_generation is None:
+        claim_generation = notification.claim_generation
     last_attempt_no = db.scalar(
         select(func.max(DeliveryAttempt.attempt_no)).where(
             DeliveryAttempt.notification_id == notification_id
@@ -264,6 +348,42 @@ def process_claimed(
     subject, body = notification.rendered_subject, notification.rendered_body
     db.rollback()  # release the read transaction before calling out
 
+    # Fencing check immediately before the external effect.
+    if not renew_claim(
+        db,
+        notification_id=notification_id,
+        claim_token=claim_token,
+        claim_generation=claim_generation,
+        lease_seconds=lease,
+        now=now,
+    ):
+        return False
+
+    stop_heartbeat = threading.Event()
+    heartbeat = None
+    if session_factory is not None and injected_now is None and lease:
+        interval = heartbeat_seconds or max(lease / 3, 0.05)
+
+        def _heartbeat() -> None:
+            while not stop_heartbeat.wait(interval):
+                hb_db = session_factory()
+                try:
+                    if not renew_claim(
+                        hb_db,
+                        notification_id=notification_id,
+                        claim_token=claim_token,
+                        claim_generation=claim_generation,
+                        lease_seconds=lease,
+                    ):
+                        return  # possession lost; finalize will reject
+                except Exception:
+                    hb_db.rollback()
+                finally:
+                    hb_db.close()
+
+        heartbeat = threading.Thread(target=_heartbeat, daemon=True)
+        heartbeat.start()
+
     error: str | None = None
     try:
         sender.send(
@@ -272,18 +392,26 @@ def process_claimed(
             subject=subject,
             body=body,
             idempotency_key=notification_id,
+            fencing_token=claim_generation,
         )
     except DeliveryError as exc:
         error = str(exc)[:300]
     except Exception as exc:  # unexpected provider failure: retryable
         error = f"{type(exc).__name__}: {exc}"[:300]
+    finally:
+        stop_heartbeat.set()
+        if heartbeat is not None:
+            heartbeat.join(timeout=5)
 
+    # With an injected clock the whole attempt is deterministic; with a
+    # real clock the lease must still be valid at finalize time.
+    finalize_now = injected_now or datetime.now(UTC)
     exhausted = attempt_no >= settings.max_attempts
     backoff = 0 if (error is None or exhausted) else 2 ** (attempt_no - 1)
     if error is None:
         values = {
             "status": NotificationStatus.sent,
-            "sent_at": now,
+            "sent_at": finalize_now,
             "next_attempt_at": None,
         }
     elif exhausted:
@@ -291,7 +419,7 @@ def process_claimed(
     else:
         values = {
             "status": NotificationStatus.queued,
-            "next_attempt_at": now + timedelta(seconds=backoff),
+            "next_attempt_at": finalize_now + timedelta(seconds=backoff),
         }
     values.update(
         {"claim_token": None, "claimed_by": None, "claim_expires_at": None}
@@ -301,7 +429,10 @@ def process_claimed(
         .where(
             Notification.id == notification_id,
             Notification.claim_token == claim_token,
+            Notification.claim_generation == claim_generation,
             Notification.status == NotificationStatus.queued,
+            Notification.claim_expires_at.is_not(None),
+            Notification.claim_expires_at > finalize_now,
         )
         .values(**values)
     )
@@ -336,19 +467,27 @@ def process_due_notifications(
     *,
     worker_id: str = "worker",
     limit: int = 20,
-    lease_seconds: int = 30,
+    lease_seconds: float = 30,
+    session_factory: Callable[[], Session] | None = None,
     now: datetime | None = None,
 ) -> int:
-    """Claim a batch of due notifications and attempt each once."""
+    """Claim a batch of due notifications and attempt each once.
+
+    Items later in the batch re-verify ownership immediately before
+    their send, so a batch that outlives its lease aborts the stale
+    items instead of sending them after another worker reclaimed them.
+    """
     claimed = claim_due_notifications(
         db, worker_id=worker_id, limit=limit,
         lease_seconds=lease_seconds, now=now,
     )
     processed = 0
-    for notification_id, token in claimed:
+    for notification_id, token, generation in claimed:
         if process_claimed(
             db, sender, notification_id=notification_id,
-            claim_token=token, now=now,
+            claim_token=token, claim_generation=generation,
+            lease_seconds=lease_seconds,
+            session_factory=session_factory, now=now,
         ):
             processed += 1
     return processed
